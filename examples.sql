@@ -1,9 +1,4 @@
--- Reference SQL snippets illustrating Part 1 (locking) and Part 2 (fragmentation)
-
--- =========================================================
--- Part 1: Pessimistic locking for a money transfer (2PL)
--- =========================================================
--- Lock accounts in deterministic order (e.g. account 1 before 2) to prevent deadlocks.
+-- Transfer using row-level exclusive locks (lock lower account_id first to avoid deadlocks)
 BEGIN;
 
 SELECT balance FROM accounts WHERE account_id = 1 FOR UPDATE;
@@ -14,18 +9,12 @@ UPDATE accounts SET balance = balance + 200 WHERE account_id = 2;
 
 COMMIT;
 
--- =========================================================
--- Part 2: Horizontal & Vertical Fragmentation predicates
--- =========================================================
--- Horizontal fragments of Customers by branch:
--- Node Tunis:
+-- Horizontal fragments for Customers by branch
 SELECT customer_id, name, phone, branch FROM customers WHERE branch = 'Tunis';
--- Node Sousse:
 SELECT customer_id, name, phone, branch FROM customers WHERE branch = 'Sousse';
--- Node Sfax:
 SELECT customer_id, name, phone, branch FROM customers WHERE branch = 'Sfax';
 
--- Vertical split separating login credentials from profile data:
+-- Vertical split for auth credentials
 CREATE TABLE customer_profiles (
   customer_id INT PRIMARY KEY,
   name VARCHAR(100) NOT NULL,

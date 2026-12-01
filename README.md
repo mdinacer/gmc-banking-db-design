@@ -1,107 +1,81 @@
-# gmc-banking-db-design
+# Banking Concurrency & Distributed DB Notes
 
-Concurrency control analysis and distributed database plan for a multi-branch banking system (Tunis, Sousse, Sfax).
+Notes for the banking system transaction management and distributed database checkpoint.
 
----
+## Part 1: Transaction Management
 
-## Part 1 — Transaction Management (Conceptual)
+Scenario: Two users transfer money involving the same account `A` at the same time (starting balance: `1000`).
 
-**Scenario:** Two users simultaneously initiate transfers involving the same account `A` (initial balance: `1000`). `T1` transfers `200` out of `A`, and `T2` transfers `100` out of `A`.
+### Concurrency issue
 
-### 1. Concurrency Issue
+The main problem here is a **lost update**. If `T1` (transfers `-200`) and `T2` (transfers `-100`) both read `A = 1000` before either one writes, `T1` writes `800` and `T2` overwrites it with `900`. The `-200` debit disappears and the balance ends up at `900` instead of `700`.
 
-The main issue is a **Lost Update**:
+A **dirty read** can also happen if someone checks the balance while an uncommitted transfer is still running and later rolls back.
 
-- Both `T1` and `T2` read `A = 1000` before either transaction writes its new balance.
-- `T1` calculates `1000 - 200 = 800` and writes `800`.
-- `T2` calculates `1000 - 100 = 900` and overwrites `800` with `900`.
-- `T1`'s `200` debit is lost, leaving `A = 900` instead of `700`.
+### Locking mechanism
 
-If another user runs `View balances` while an uncommitted transfer is in progress under a weak isolation level (like Read Uncommitted), a **Dirty Read** can also occur.
+- Use **exclusive locks (X-lock)** on any account row being updated during a transfer (e.g. `SELECT ... FOR UPDATE`). Only one transaction can modify the account at a time; the other waits until `COMMIT` or `ROLLBACK`.
+- Use **shared locks (S-lock)** for reading balances (`View balances`) so multiple reads can run together when no transfer holds an exclusive lock.
+- Lock accounts in a fixed order (like smallest `account_id` first) so two transfers between the same pair of accounts don't deadlock.
 
-### 2. Locking Mechanism
+### Pessimistic vs. optimistic locking
 
-- **Exclusive locks (`X-lock`) for transfers:** Any transaction debiting or crediting an account acquires an exclusive row lock (`SELECT ... FOR UPDATE` under Two-Phase Locking) before reading and updating the balance. While `T1` holds the `X-lock` on `A`, `T2` waits until `T1` commits or rolls back.
-- **Shared locks (`S-lock`) for balance checks:** `View balances` acquires a shared lock. Multiple users can read balances at the same time when no transfer is modifying the row, and reads are blocked from seeing uncommitted changes.
-- **Deadlock avoidance:** When locking two accounts in a transfer (source and destination), always lock rows in ascending `account_id` order so two opposite transfers cannot deadlock.
+I would use **pessimistic locking**. For bank balances, you don't want two transfers reading the same money, failing at commit time, and having to retry under load. Locking the row upfront avoids double-spending and keeps the balance consistent.
 
-### 3. Pessimistic vs. Optimistic Locking
+### Concurrent operations table
 
-**Pessimistic locking** is the better fit here:
+Suppose `A` starts at `1000`. `T1` wants to debit `200`, and `T2` wants to debit `100`.
 
-- Account balances are high-value shared state where conflicting writes (or double-spending the same balance) must be prevented upfront rather than detected after the fact.
-- Under contention on a busy account (for example, a shared or merchant account), optimistic locking would cause repeated commit-time version conflicts and retries. Blocking briefly at row lock acquisition is safer and more predictable for money transfers.
+Without locking (unsafe - lost update):
 
-### 4. Concurrent Schedule Comparison
-
-Assume initial balance `A = 1000`, `T1` debits `200`, `T2` debits `100` (expected final balance = `700`).
-
-#### Without locking (Unsafe — Lost Update)
-
-| Step | T1 (Transfer 200 from A) | T2 (Transfer 100 from A) | DB Balance (`A`) | Status |
+| Step | T1 | T2 | Balance of A | Safe? |
 | :--- | :--- | :--- | :--- | :--- |
-| 1 | `BEGIN` | | `1000` | |
-| 2 | `READ(A)` → `1000` | `BEGIN` | `1000` | |
-| 3 | | `READ(A)` → `1000` | `1000` | |
-| 4 | `A = 1000 - 200 = 800` | `A = 1000 - 100 = 900` | `1000` | |
-| 5 | `WRITE(A = 800)` | | `800` | |
-| 6 | `COMMIT` | `WRITE(A = 900)` | `900` | `T1` update overwritten |
-| 7 | | `COMMIT` | `900` | **Unsafe** (expected `700`) |
+| 1 | `BEGIN` | | 1000 | |
+| 2 | `READ(A)` -> 1000 | `BEGIN` | 1000 | |
+| 3 | | `READ(A)` -> 1000 | 1000 | |
+| 4 | `WRITE(A = 800)` | | 800 | |
+| 5 | `COMMIT` | `WRITE(A = 900)` | 900 | No (T1 update lost) |
+| 6 | | `COMMIT` | 900 | Unsafe (should be 700) |
 
-#### With Exclusive Lock (Safe)
+With exclusive locking (safe):
 
-| Step | T1 (Transfer 200 from A) | T2 (Transfer 100 from A) | Lock on `A` | DB Balance (`A`) | Status |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| 1 | `BEGIN`, `X-LOCK(A)` | | `T1` | `1000` | |
-| 2 | `READ(A)` → `1000` | `BEGIN`, requests `X-LOCK(A)` (waits) | `T1` | `1000` | |
-| 3 | `WRITE(A = 800)` | *(waiting)* | `T1` | `800` | |
-| 4 | `COMMIT`, `UNLOCK(A)` | | Free | `800` | |
-| 5 | | Acquires `X-LOCK(A)`, `READ(A)` → `800` | `T2` | `800` | |
-| 6 | | `WRITE(A = 700)` | `T2` | `700` | |
-| 7 | | `COMMIT`, `UNLOCK(A)` | Free | `700` | **Safe** (expected `700`) |
+| Step | T1 | T2 | Balance of A | Safe? |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `BEGIN`, `X-LOCK(A)` | | 1000 | |
+| 2 | `READ(A)` -> 1000 | `BEGIN`, waits for `X-LOCK(A)` | 1000 | |
+| 3 | `WRITE(A = 800)` | waiting | 800 | |
+| 4 | `COMMIT`, `UNLOCK(A)` | | 800 | |
+| 5 | | gets `X-LOCK(A)`, `READ(A)` -> 800 | 800 | |
+| 6 | | `WRITE(A = 700)`, `COMMIT`, `UNLOCK(A)` | 700 | Safe |
 
 ---
 
-## Part 2 — Distributed Database Planning (High-Level)
+## Part 2: Distributed Database Planning
 
-**Branches:** Tunis, Sousse, Sfax.
+Branches: **Tunis**, **Sousse**, **Sfax**.
 
-### 1. Horizontal Fragmentation (`Customers`)
+### Horizontal fragmentation for `Customers`
 
-Partition `Customers` by row using the `branch` column so each branch node stores its own customers locally:
+Split `Customers` by row on the `branch` column and store each fragment at its branch server:
 
-- `Customers_Tunis` (`branch = 'Tunis'`) → stored at the **Tunis** node
-- `Customers_Sousse` (`branch = 'Sousse'`) → stored at the **Sousse** node
-- `Customers_Sfax` (`branch = 'Sfax'`) → stored at the **Sfax** node
+- `Customers_Tunis`: `branch = 'Tunis'` -> Tunis node
+- `Customers_Sousse`: `branch = 'Sousse'` -> Sousse node
+- `Customers_Sfax`: `branch = 'Sfax'` -> Sfax node
 
-This satisfies fragmentation rules:
-- **Completeness & Disjointness:** Every customer has one home branch, so every row appears in exactly one fragment.
-- **Reconstruction:** The global `Customers` view can be rebuilt with `UNION ALL` across the three fragments.
+Since every customer belongs to one home branch, there's no overlap, and the full table can still be queried with `UNION ALL` if needed.
 
-### 2. Vertical Fragmentation
+### Vertical fragmentation
 
-Separate **`password_hash`** (or login credentials: `email`, `password_hash`, `last_login`) into a dedicated `CustomerAuth(customer_id, email, password_hash)` table:
+Move login/auth columns (`email`, `password_hash`) into a separate `CustomerAuth(customer_id, email, password_hash)` table. Most teller/profile queries only need `name`, `phone`, and `branch`, so keeping `password_hash` in another table avoids loading sensitive fields unnecessarily and makes permissions easier to lock down.
 
-- Authentication fields are only read during login, whereas tellers and internal services mostly query profile fields (`name`, `phone`, `branch`).
-- Keeping credentials out of the main `Customers` table narrows row width and isolates sensitive auth columns under stricter permissions.
+### Replication across branches
 
-### 3. Replication Strategy
+- **Customer info** (`customer_id`, `name`, `phone`, `home_branch`) should be replicated across all three branches. That way, if a customer from Sfax walks into the Tunis branch, staff can still verify their profile locally without waiting on a remote branch server.
+- **Account balances** should not be loosely replicated everywhere because stale copies could allow double-spending; keep the source of truth at the home branch (or use synchronous writes).
+- **Transaction history** shouldn't be replicated to every branch either since it grows fast and copying every row across all nodes wastes bandwidth and storage.
 
-- **Replicate across all branches:** **Customer info** (non-sensitive profile fields such as `customer_id`, `name`, `phone`, `home_branch`).
-  - *Why:* If a Sfax customer walks into the Tunis branch, Tunis staff can verify their identity immediately from the local replica without a slow cross-branch lookup.
-- **Do not replicate asynchronously everywhere:**
-  - **Account balances:** Replicating mutable balances across all nodes with eventual consistency risks stale reads and double-spending. Balances should remain authoritative at the home branch (or use synchronous coordination).
-  - **Transaction history:** Append-only and grows continuously; full replication to every branch wastes disk and network bandwidth for data mostly queried by one user or branch.
+### Allocation for transaction history
 
-### 4. Allocation for Transaction History: Static vs. Dynamic
+I would use **dynamic allocation**. Customer activity changes over time -- if someone opens an account in Sousse and later uses the Tunis branch most of the time, their recent transactions can move closer to Tunis, while older transactions can be archived to cold/central storage instead of sitting on every branch node forever.
 
-**Dynamic allocation** is the better choice for transaction history:
-
-- Access patterns change over time. Recent transactions for an active customer should sit close to the branch/region they currently use most (even if they relocate from Sousse to Tunis), while older records become cold and can be moved to central archive storage.
-- Static allocation pins records forever to where they were created, causing unnecessary cross-branch queries when customers move and forcing every branch node to store years of cold history.
-
----
-
-## SQL Reference
-
-See [examples.sql](./examples.sql) for the SQL representation of the pessimistic transfer lock and the horizontal/vertical fragmentation definitions.
+See `examples.sql` for the SQL snippets.
